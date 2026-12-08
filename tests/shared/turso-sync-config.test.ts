@@ -7,6 +7,11 @@ import { CONFIG, initConfig } from "../../src/config.js";
 import { sanitizeMemoryField } from "../../src/memory/privacy.js";
 
 const originalLogFile = process.env.OPENCODE_MEM_LOG_FILE;
+const originalSyncConfig = {
+  tursoSyncUrl: CONFIG.tursoSyncUrl,
+  tursoSyncAuthToken: CONFIG.tursoSyncAuthToken,
+  tursoSyncIntervalMs: CONFIG.tursoSyncIntervalMs,
+};
 const normalizePath = (value: unknown) => String(value).replace(/\\/g, "/");
 
 function loadConfig(
@@ -36,6 +41,11 @@ function loadConfig(
 afterEach(() => {
   if (originalLogFile === undefined) delete process.env.OPENCODE_MEM_LOG_FILE;
   else process.env.OPENCODE_MEM_LOG_FILE = originalLogFile;
+  // Never leak an enabled sync config into later test files: ready.ts now
+  // starts sync when the keys are set.
+  CONFIG.tursoSyncUrl = originalSyncConfig.tursoSyncUrl;
+  CONFIG.tursoSyncAuthToken = originalSyncConfig.tursoSyncAuthToken;
+  CONFIG.tursoSyncIntervalMs = originalSyncConfig.tursoSyncIntervalMs;
 });
 
 describe("Turso Cloud sync config", () => {

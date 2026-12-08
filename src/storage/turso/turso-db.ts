@@ -123,8 +123,19 @@ const CHECKPOINT_TIMEOUT_MS = 1500;
 export class TursoDb {
   constructor(
     private readonly database: Database,
-    private readonly checkpointTimeoutMs: number = CHECKPOINT_TIMEOUT_MS
+    private readonly checkpointTimeoutMs: number = CHECKPOINT_TIMEOUT_MS,
+    /** Leader-only best-effort sync-after-write hook. Must never throw. */
+    private readonly onWrite?: () => void
   ) {}
+
+  private notifyWrite(): void {
+    if (!this.onWrite) return;
+    try {
+      this.onWrite();
+    } catch {
+      // A scheduling failure must never fail an application write.
+    }
+  }
 
   getClient(): Database {
     return this.database;
@@ -141,6 +152,7 @@ export class TursoDb {
     const info = Array.isArray(normalized)
       ? await this.database.run(sql, ...normalized)
       : await this.database.run(sql, normalized);
+    this.notifyWrite();
     return statementToResultSet([], Number(info.changes ?? 0), info.lastInsertRowid);
   }
 
@@ -156,6 +168,7 @@ export class TursoDb {
       })),
       batchMode
     );
+    if (mode !== "read") this.notifyWrite();
     return results.map(toResultSet);
   }
 
@@ -180,6 +193,7 @@ export class TursoDb {
     const info = Array.isArray(normalized)
       ? await this.database.run(sql, ...normalized)
       : await this.database.run(sql, normalized);
+    this.notifyWrite();
     return Number(info.changes ?? 0);
   }
 
@@ -211,7 +225,9 @@ export class TursoDb {
       );
       return fn(adapter);
     });
-    return wrapped[txnMode]();
+    const result = await wrapped[txnMode]();
+    if (mode !== "read") this.notifyWrite();
+    return result;
   }
 
   /**

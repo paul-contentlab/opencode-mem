@@ -16,6 +16,7 @@ import type { ProviderDirectoryEntry } from "./server/api-handlers.js";
 import { ensureTursoReady } from "./storage/turso/ready.js";
 import { tursoConnectionManager } from "./storage/turso/connection-manager.js";
 import { claimPluginTurso } from "./storage/turso/plugin-refs.js";
+import { releaseTursoSyncLeadershipSync } from "./storage/turso/sync-coordinator.js";
 import { waitForExclusiveStorageAccess } from "./storage/turso/storage-handoff.js";
 import { WebAuth } from "./server/web-auth.js";
 
@@ -773,6 +774,14 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
   };
   const exitHandler = () => {
     // Best-effort sync close when the host exits without SIGINT/SIGTERM.
+    // Never sync here: no network I/O in an exit handler. Releasing the leader
+    // lease is cheap, idempotent and synchronous; dead-PID takeover covers a
+    // crash that skips this.
+    try {
+      releaseTursoSyncLeadershipSync();
+    } catch {
+      // ignore — module may already be torn down
+    }
     if (!cleanedUp) {
       try {
         tursoConnectionManager.closeAllSync();

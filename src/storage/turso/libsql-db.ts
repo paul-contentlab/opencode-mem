@@ -130,6 +130,12 @@ export interface LibsqlDbOptions {
    * when the underlying client was created with `syncUrl`/`authToken`.
    */
   syncOnClose?: boolean;
+  /**
+   * Fold the WAL into the main file before closing. Sync rounds must pass
+   * `false`: the leader never checkpoints or truncates `-wal` while followers
+   * may hold the WAL open through `-tshm` (issue #435).
+   */
+  checkpointOnClose?: boolean;
   checkpointTimeoutMs?: number;
   syncTimeoutMs?: number;
 }
@@ -207,39 +213,49 @@ export class LibsqlDb {
     }
   }
 
-  /** Push the local replica to Turso Cloud. Never throws. */
-  private async syncBeforeClose(): Promise<void> {
-    let sync: ReturnType<Client["sync"]>;
-    try {
-      sync = this.client.sync();
-    } catch (error) {
-      safeLog("Libsql replica sync before close failed", { error: String(error) });
-      return;
-    }
+  /** Bounded sync that always drains the native operation before returning. */
+  private async runSync(
+    timeoutMs: number
+  ): Promise<{ frame_no?: number; frames_synced?: number } | undefined> {
+    const sync = this.client.sync();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
+      return await Promise.race([
         sync,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`timed out after ${this.syncTimeoutMs}ms`)),
-            this.syncTimeoutMs
-          );
+          timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
         }),
       ]);
-      if (result) {
-        safeLog("Libsql replica sync before close", {
-          frame_no: result.frame_no,
-          frames_synced: result.frames_synced,
-        });
-      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      // Never close the client while the native sync is still in flight.
+      await sync.catch(() => {});
+    }
+  }
+
+  /**
+   * Push/pull the embedded replica once. Used by the leader's gated sync
+   * rounds (which drive the cadence themselves and pass no `syncInterval`).
+   * Throws on network/sync failure; callers decide whether to continue.
+   */
+  async sync(options: { timeoutMs?: number } = {}): Promise<{
+    frame_no?: number;
+    frames_synced?: number;
+  }> {
+    return (await this.runSync(options.timeoutMs ?? this.syncTimeoutMs)) ?? {};
+  }
+
+  /** Push the local replica to Turso Cloud. Never throws. */
+  private async syncBeforeClose(): Promise<void> {
+    try {
+      const result = await this.runSync(this.syncTimeoutMs);
+      safeLog("Libsql replica sync before close", {
+        frame_no: result?.frame_no,
+        frames_synced: result?.frames_synced,
+      });
     } catch (error) {
       // Includes SyncNotSupported for a plain file client and network failures.
       safeLog("Libsql replica sync before close failed", { error: String(error) });
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      // Do not close the client while the native sync is still in flight.
-      await sync.catch(() => {});
     }
   }
 
@@ -281,7 +297,9 @@ export class LibsqlDb {
     if (this.options.syncOnClose) {
       await this.syncBeforeClose();
     }
-    await this.checkpointBeforeClose();
+    if (this.options.checkpointOnClose !== false) {
+      await this.checkpointBeforeClose();
+    }
     try {
       this.client.close();
     } catch (error) {

@@ -1,4 +1,4 @@
-import { createClient, type Client, type Config } from "@libsql/client";
+import { type Config } from "@libsql/client";
 import { connect, type Database } from "@tursodatabase/database";
 import type { DatabaseOpts, EncryptionOpts } from "@tursodatabase/database-common";
 import { existsSync, mkdirSync } from "node:fs";
@@ -6,9 +6,11 @@ import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
 import { CONFIG } from "../../config.js";
 import { log, safeLog } from "../../shared/logger.js";
 import { collectReleasedSqliteHandles } from "./sqlite-handle-release.js";
-import { LibsqlDb } from "./libsql-db.js";
 import { TursoDb } from "./turso-db.js";
 import { resolveOrCreateDatabaseEncryptionKey } from "./encryption-key.js";
+import { readSyncGeneration } from "./sync-leader.js";
+import { getTursoSyncRole } from "./sync-role.js";
+import { waitForSyncOperationToFinish } from "./operation-lock.js";
 import {
   isWalIndexCorruptionError,
   quarantineWalSidecars,
@@ -116,6 +118,22 @@ export function isTursoSyncEnabled(
   return resolveTursoSyncSettings(config) !== null;
 }
 
+/** Sync-enabled connection strategy for this process. */
+export type SyncConnectionStrategy = "local" | "leader" | "follower";
+
+/**
+ * Per-process dispatch. Both `leader` and `follower` keep `TursoDb` pooled
+ * handles; the difference is that only the leader ever swaps in a `LibsqlDb`
+ * client, and only inside a gated round. `suspended` (bootstrap aborted) and
+ * `disabled` behave as follower/local respectively.
+ */
+export function resolveSyncConnectionStrategy(
+  config: TursoSyncConfigShape = CONFIG as unknown as TursoSyncConfigShape
+): SyncConnectionStrategy {
+  if (!isTursoSyncEnabled(config)) return "local";
+  return getTursoSyncRole() === "leader" ? "leader" : "follower";
+}
+
 export interface BuildLibsqlConfigParams {
   dbPath: string;
   encryption?: EncryptionOpts | null;
@@ -155,7 +173,13 @@ export function buildLibsqlClientConfig({
   return config;
 }
 
-export type LibsqlClientFactory = (config: Config) => Client;
+/**
+ * How long a `getConnection` waits for a leader sync round/bootstrap to release
+ * `.turso-operation.lock` before failing loudly. Opening a shard while a libsql
+ * client owns it is the unproven cross-engine access the round gate exists to
+ * prevent, so this is a bounded wait, not a fallback.
+ */
+export const SYNC_OPEN_WAIT_MS = 30_000;
 
 export function resolveDatabaseEncryption(): EncryptionOpts | null {
   const hexkey = resolveOrCreateDatabaseEncryptionKey();
@@ -207,12 +231,33 @@ export class TursoConnectionManager {
    */
   private readonly healedPaths = new Set<string>();
   private readonly warnedForeignShmPaths = new Set<string>();
+  /**
+   * Round generation each pooled handle was opened under. Followers (and the
+   * leader's own idle handles) reopen once when the leader publishes a new
+   * generation, which rebuilds the WAL index and exposes freshly pulled frames.
+   */
+  private readonly connectionGenerations = new Map<string, number>();
+  /** Optional best-effort sync-after-write hook (leader only). */
+  private writeObserver: (() => void) | null = null;
 
   constructor(
     private readonly connectFactory: ConnectFactory = connect,
-    private shardIdleMs: number = SHARD_CONNECTION_IDLE_MS,
-    private readonly libsqlClientFactory: LibsqlClientFactory = createClient
+    private shardIdleMs: number = SHARD_CONNECTION_IDLE_MS
   ) {}
+
+  /** Install/clear the leader-only sync-after-write hook (see sync-coordinator). */
+  setWriteObserver(observer: (() => void) | null): void {
+    this.writeObserver = observer;
+  }
+
+  private notifyWrite(): void {
+    if (!this.writeObserver) return;
+    try {
+      this.writeObserver();
+    } catch {
+      // Best-effort: a sync scheduling failure must never fail an app write.
+    }
+  }
 
   /** Test hook: shorten idle eviction so a migration can span several intervals. */
   setShardIdleMs(ms: number): void {
@@ -446,6 +491,15 @@ export class TursoConnectionManager {
     if (this.warnedForeignShmPaths.has(dbPath)) return;
     if (!existsSync(`${dbPath}-shm`) || !existsSync(`${dbPath}-tshm`)) return;
     this.warnedForeignShmPaths.add(dbPath);
+    if (isTursoSyncEnabled()) {
+      // A sync round opens libsql beside the Turso `-tshm`; libsql leaves its
+      // own `-shm` behind. That is expected in sync mode, not a foreign writer.
+      log("Libsql sync replica left -shm beside -tshm (expected in sync mode)", {
+        path: dbPath,
+        hint: "This is created by the leader's embedded-replica round; no action needed.",
+      });
+      return;
+    }
     log("Foreign SQLite process touched this store (-shm beside -tshm)", {
       path: dbPath,
       hint:
@@ -456,51 +510,15 @@ export class TursoConnectionManager {
   }
 
   /**
-   * Open a Turso Cloud embedded replica through `@libsql/client`. The turso
-   * WAL-index recovery path is engine-specific and skipped here; `LibsqlDb`
-   * runs the equivalent best-effort WAL checkpoint (and replica sync) before
-   * close.
+   * Sync-enabled dispatch: **every process, leader or follower, keeps Turso
+   * handles for application traffic.** The leader is the only process that
+   * creates libsql clients, and only inside `/turso-operation.lock`-gated
+   * rounds (see `sync-rounds.ts`). Followers never call `sync()`; they see
+   * pulled frames by reopening once when `round.json`'s generation changes.
    *
-   * `LibsqlDb` exposes the exact public surface of `TursoDb`, so the pooled
-   * handle keeps its type and every caller is engine-agnostic.
+   * This is why there is no "leader uses LibsqlDb" branch: keeping the proven
+   * Turso daily path for all processes is decision #1 in SYNC-DESIGN.md.
    */
-  private async openLibsqlSyncConnection(
-    dbPath: string,
-    encryption: EncryptionOpts | null,
-    sync: TursoSyncSettings
-  ): Promise<TursoDb> {
-    let db: LibsqlDb | null = null;
-    try {
-      const config = buildLibsqlClientConfig({ dbPath, encryption, sync });
-      db = new LibsqlDb(this.libsqlClientFactory(config), { syncOnClose: true });
-      await db.execute("PRAGMA foreign_keys = ON");
-      const handle = db as unknown as TursoDb;
-      this.connections.set(dbPath, handle);
-      this.touchConnection(dbPath);
-      return handle;
-    } catch (error) {
-      if (db) {
-        try {
-          await db.close();
-        } catch {
-          // ignore close errors during cleanup
-        }
-      }
-      if (encryption) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (isTursoMultiProcessLockError(error)) {
-          throw wrapTursoOpenError(dbPath, error);
-        }
-        throw new Error(
-          `Failed to open encrypted database ${dbPath}: ${message}. ` +
-            `Check databaseEncryptionKey / cipher, or remove encryption config for plaintext shards.`,
-          { cause: error }
-        );
-      }
-      throw wrapTursoOpenError(dbPath, error);
-    }
-  }
-
   async getConnection(dbPath: string): Promise<TursoDb> {
     if (this.closingPromise) {
       await this.closingPromise;
@@ -511,10 +529,31 @@ export class TursoConnectionManager {
     }
     assertPathInsideStorage(dbPath);
 
-    const existing = this.connections.get(dbPath);
-    if (existing) {
-      this.touchConnection(dbPath);
-      return existing;
+    const strategy = resolveSyncConnectionStrategy();
+    const syncEnabled = strategy !== "local";
+    if (syncEnabled) {
+      // Leader and follower both use this path. Only the leader's gated rounds
+      // create LibsqlDb clients; no pooled handle here is ever a libsql client.
+      // Opening while a round/bootstrap owns the store is the hazardous case,
+      // so serialize it behind the same lock instead of racing libsql.
+      await waitForSyncOperationToFinish(SYNC_OPEN_WAIT_MS);
+      const generation = readSyncGeneration(CONFIG.storagePath);
+      const existing = this.connections.get(dbPath);
+      if (existing) {
+        if (this.connectionGenerations.get(dbPath) === generation) {
+          this.touchConnection(dbPath);
+          return existing;
+        }
+        // Reopen once per generation bump. The close below is bounded and
+        // rebuilds the handle from the current `-wal` (already-proven recovery).
+        await this.closeConnection(dbPath);
+      }
+    } else {
+      const existing = this.connections.get(dbPath);
+      if (existing) {
+        this.touchConnection(dbPath);
+        return existing;
+      }
     }
 
     const inFlight = this.pending.get(dbPath);
@@ -529,18 +568,17 @@ export class TursoConnectionManager {
       }
 
       const encryption = resolveDatabaseEncryption();
-      const sync = resolveTursoSyncSettings();
-      if (sync) {
-        return await this.openLibsqlSyncConnection(dbPath, encryption, sync);
-      }
       const opts = buildConnectOptions(encryption);
       let database: Database | null = null;
       try {
         database = await this.connectWithWalIndexRecovery(dbPath, opts);
-        const db = new TursoDb(database);
+        const db = new TursoDb(database, undefined, () => this.notifyWrite());
         await db.execute("PRAGMA foreign_keys = ON");
         this.warnOnForeignSqliteShm(dbPath);
         this.connections.set(dbPath, db);
+        if (syncEnabled) {
+          this.connectionGenerations.set(dbPath, readSyncGeneration(CONFIG.storagePath));
+        }
         this.touchConnection(dbPath);
         return db;
       } catch (error) {
@@ -604,6 +642,7 @@ export class TursoConnectionManager {
           }
 
           this.connections.delete(dbPath);
+          this.connectionGenerations.delete(dbPath);
         }
 
         await collectReleasedSqliteHandles();
@@ -634,6 +673,7 @@ export class TursoConnectionManager {
         })
       );
       this.connections.clear();
+      this.connectionGenerations.clear();
       this.pending.clear();
       await collectReleasedSqliteHandles();
     })();
@@ -655,6 +695,7 @@ export class TursoConnectionManager {
       }
     }
     this.connections.clear();
+    this.connectionGenerations.clear();
     this.pending.clear();
   }
 }

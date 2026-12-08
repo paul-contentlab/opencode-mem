@@ -1,4 +1,5 @@
 import { tursoConnectionManager } from "./connection-manager.js";
+import { stopTursoSync } from "./sync-coordinator.js";
 import { tursoShardManager } from "./shard-manager.js";
 import { resetTursoReady } from "./ready.js";
 import { userPromptManager } from "../../profile/user-prompt/user-prompt-manager.js";
@@ -36,6 +37,9 @@ export async function releasePluginTurso(): Promise<boolean> {
 }
 
 export async function closeTursoAndInvalidateCaches(): Promise<void> {
+  // Stop sync first: wait out an in-flight round, make the bounded final push
+  // if this process is leader, and release the lease before closing handles.
+  await stopTursoSync();
   await tursoConnectionManager.closeAll();
   tursoShardManager.reset();
   resetTursoReady();

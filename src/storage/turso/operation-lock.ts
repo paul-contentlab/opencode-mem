@@ -21,7 +21,7 @@ const OPERATION_LOCK = ".turso-operation.lock";
 // at those boundaries, so total migration duration is not limited by this lease.
 export const TURSO_LOCK_STALE_MS = 30 * 60 * 1000;
 
-interface LockState {
+export interface LockState {
   id?: string;
   pid: number;
   timestamp?: string;
@@ -91,8 +91,18 @@ export function isTursoLockOwnershipLostError(
   return error instanceof TursoLockOwnershipLostError;
 }
 
-/** Shared lease check for both write gating and atomic migration acquisition. */
-export function readLiveTursoLock(path: string): LockState | null {
+/**
+ * Shared lease check for both write gating and atomic migration acquisition.
+ *
+ * `maxAgeMs` defaults to the migration lease (30 min). Sync uses the same
+ * machinery with a shorter TTL: a healthy sync leader heartbeats every round
+ * (~60 s), so 10 minutes of silence means a stuck leader, not a slow one.
+ */
+export function readLiveTursoLock(
+  path: string,
+  maxAgeMs: number = TURSO_LOCK_STALE_MS,
+  label: string = "Turso migration lock"
+): LockState | null {
   let fd: number;
   try {
     fd = openSync(path, "r");
@@ -107,7 +117,7 @@ export function readLiveTursoLock(path: string): LockState | null {
     if (state && Number.isInteger(state.pid) && state.pid > 0) {
       const age = lockAgeMs(identity, state);
       if (isProcessAlive(state.pid)) {
-        if (age === null || age <= TURSO_LOCK_STALE_MS) return state;
+        if (age === null || age <= maxAgeMs) return state;
         reason = "progress heartbeat expired";
       } else {
         reason = "dead PID";
@@ -129,11 +139,11 @@ export function readLiveTursoLock(path: string): LockState | null {
     removed,
   };
   try {
-    log("WARNING: Invalidating stale Turso migration lock", details);
+    log(`WARNING: Invalidating stale ${label}`, details);
   } catch {
     // Audit even when the log destination is unavailable; logging must not
     // turn an unowned lock into a permanent write outage.
-    console.warn("WARNING: Invalidating stale Turso migration lock", details);
+    console.warn(`WARNING: Invalidating stale ${label}`, details);
   }
   if (!removed) {
     try {
@@ -176,6 +186,39 @@ export function heartbeatTursoLock(path: string, expectedId: string): void {
     );
   } finally {
     if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Wait (bounded) while a sync round or bootstrap holds `.turso-operation.lock`.
+ *
+ * A follower *open* during a libsql round is exactly the concurrent
+ * cross-engine access that is unproven (issue #435), so opens are serialized
+ * too, not just writes. Only sync operations are waited on: migrations already
+ * close/replace handles through the manager, so changing those semantics here
+ * would be out of scope.
+ */
+export async function waitForSyncOperationToFinish(
+  timeoutMs: number,
+  storagePath: string = CONFIG.storagePath,
+  pollMs = 50
+): Promise<void> {
+  const path = join(storagePath, OPERATION_LOCK);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = readLiveTursoLock(path);
+    if (!state || !state.operation?.startsWith("turso-sync-")) return;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for ${state.operation} ` +
+          `(process ${state.pid}) to finish before opening a database.`
+      );
+    }
+    await sleep(pollMs);
   }
 }
 

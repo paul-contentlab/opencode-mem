@@ -537,10 +537,23 @@
   // Optional Turso Cloud embedded-replica sync. Off by default: storage stays
   // local unless BOTH the libSQL URL and auth token below are set. Put the
   // token in an env var or secret store (env://VAR / file://path), not here.
+  // These keys are global-only (a project config that sets them is rejected).
+  //
+  // Live-test configuration:
+  //   export TURSO_SYNC_TOKEN="<turso database auth token>"
   // "tursoSyncUrl": "libsql://<db>-<org>.turso.io",
-  // "tursoSyncAuthToken": "env://TURSO_AUTH_TOKEN",
-  // Push/pull interval in ms (default 60000). Only used when sync is enabled.
+  // "tursoSyncAuthToken": "env://TURSO_SYNC_TOKEN",
+  // Push/pull interval in ms (default 60000, minimum 1000).
   // "tursoSyncIntervalMs": 60000,
+  //
+  // One session per storagePath is elected leader; it pushes/pulls all DBs under
+  // the shared .turso-operation.lock. Followers keep normal Turso handles and
+  // see pulled frames on the next round via round.json generation bumps.
+  // First enable backs up each DB to <db>.pre-sync-<ISO>.bak, verifies row
+  // counts, and aborts (restoring the backup) if an empty remote would overwrite
+  // local data. Progress lives under <storagePath>/sync/ and is crash-resumable.
+  // Kill switch: remove tursoSyncUrl (and the token) and restart; local files
+  // were never replaced, so markers/backups are ignored and storage is local-only.
 
   // ============================================
   // User Profile System

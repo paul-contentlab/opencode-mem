@@ -105,19 +105,32 @@ If a shard becomes incompatible (for example after changing `embeddingDimensions
 
 ### Optional Turso Cloud sync
 
-Local-only storage is the default. To replicate the store to Turso Cloud, set **both** the embedded-replica URL and an auth token:
+Local-only storage is the default. To replicate the store to Turso Cloud, put **both** the embedded-replica URL and an auth token in the global config (`~/.config/opencode/opencode-mem.jsonc`):
 
 ```jsonc
 {
   "tursoSyncUrl": "libsql://<db>-<org>.turso.io",
-  "tursoSyncAuthToken": "env://TURSO_AUTH_TOKEN",
+  "tursoSyncAuthToken": "env://TURSO_SYNC_TOKEN",
   "tursoSyncIntervalMs": 60000,
 }
 ```
 
-Sync is off unless `tursoSyncUrl` and `tursoSyncAuthToken` are both set; setting `tursoSyncIntervalMs` alone does not enable it and logs a warning. `tursoSyncIntervalMs` defaults to `60000` (60 seconds) and controls how often the embedded replica pushes/pulls. Setting only one of the URL/token pair fails startup with an error naming the missing key.
+```bash
+# Set the token in the environment that starts OpenCode:
+export TURSO_SYNC_TOKEN="<turso database auth token>"
+```
 
-Treat the auth token as a secret: put it in an environment variable or secret store (`env://VAR` or `file://path`), never in a committed config file. It is never printed in logs. The URL itself is not secret.
+That is the entire live-test configuration: `tursoSyncUrl` (the `libsql://` URL from `turso db show`), `tursoSyncAuthToken` (prefer `env://TURSO_SYNC_TOKEN`; `file://path` and literals also work), and optionally `tursoSyncIntervalMs` (default `60000` ms, minimum `1000`). These keys are **global-only**; a project config that sets them fails startup so a project cannot redirect the global token to another endpoint.
+
+Sync is off unless `tursoSyncUrl` and `tursoSyncAuthToken` are both set; setting `tursoSyncIntervalMs` alone does not enable it and logs a warning. Setting only one of the URL/token pair fails startup with an error naming the missing key. The token is never printed in logs.
+
+**One leader per `storagePath`.** Every OpenCode session may share the store, but exactly one process is elected leader through `<storagePath>/sync/leader.lock`. The leader serially pushes/pulls every database under the shared `.turso-operation.lock`; followers keep normal Turso handles, never create libsql clients, and never call `sync()`. They see pulled frames after the next round by reopening their handles when `<storagePath>/sync/round.json` changes generation. If the leader dies, another session takes over on the next election check (about 15 s, plus jitter). Do not run two different `storagePath` copies against the same cloud database.
+
+**First enable makes backups and verifies them.** For each existing database the leader copies it to `<db>.pre-sync-<ISO>.bak`, verifies row counts on the copy, opens the original once through libsql as a smoke test, then runs the bootstrap sync. If the cloud database is empty, the first sync must push local data; if local row counts drop instead (an empty remote snapshot pulled over local data), bootstrap aborts, restores the backup, writes `<storagePath>/sync/bootstrap-aborted.json`, and leaves sync off. If the cloud database already has rows and no `<storagePath>/sync/seeded/<db>.json` marker exists, the bootstrap refuses to blind-sync and either reconciles by `updated_at` (newer wins) or aborts with rollback instructions. Progress is crash-resumable: seeded files are skipped on the next startup. The two newest `.pre-sync-*.bak` files per database are retained after seeding.
+
+**Kill switch.** Unset `tursoSyncUrl` (and `tursoSyncAuthToken`) and restart OpenCode: the store returns to pure-local storage immediately. Local files are never replaced or deleted in the happy path, so leftover `sync/` markers and `.pre-sync-*.bak` files are ignored, and Turso multiprocess WAL resumes exactly as before. To roll back fully, restore the newest `.pre-sync-*.bak` over each database (with its `-wal`/`-shm`/`-tshm` sidecars) and drop/recreate the cloud database.
+
+**Encryption.** `databaseEncryptionEnabled` works with sync experimentally: `@libsql/client` accepts `encryptionKey` together with `syncUrl`, but encrypted-frame replication has not yet been verified against a real Turso Cloud database. If you enable both, keep an independent copy of the key and test with a scratch profile first. On Windows, sync works in Turso's single-owner mode (as without sync): only one session can own the databases at a time.
 
 ## Schema migrations
 

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Client } from "@libsql/client";
 import type { EncryptionOpts } from "@tursodatabase/database-common";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG } from "../../src/config.js";
@@ -11,6 +10,12 @@ import {
   isTursoSyncEnabled,
   resolveTursoSyncSettings,
 } from "../../src/storage/turso/connection-manager.js";
+import { syncLeaderLockPath, syncStateDir } from "../../src/storage/turso/sync-leader.js";
+import {
+  resetTursoSyncForTests,
+  startTursoSync,
+} from "../../src/storage/turso/sync-coordinator.js";
+import { getTursoSyncRole } from "../../src/storage/turso/sync-role.js";
 import { cleanupTursoTestDirectory } from "./turso-test-utils.js";
 
 type MutableSyncConfig = typeof CONFIG & {
@@ -132,55 +137,24 @@ describe("turso connection manager sync dispatch", () => {
     };
   }
 
-  function fakeLibsqlClient() {
-    const calls: string[] = [];
-    const client = {
-      execute: async (statement: string | { sql: string }) => {
-        const sql = typeof statement === "string" ? statement : statement.sql;
-        calls.push(sql);
-        return {
-          columns: [],
-          columnTypes: [],
-          rows: [],
-          rowsAffected: 0,
-        };
-      },
-      sync: async () => {
-        calls.push("sync");
-        return { frame_no: 1, frames_synced: 0 };
-      },
-      close: () => {
-        calls.push("close");
-      },
-      closed: false,
-      protocol: "file",
-    } as unknown as Client;
-    return { client, calls };
-  }
-
   it("keeps the existing turso connect path when sync is disabled", async () => {
     baseDir = mkdtempSync(join(tmpdir(), "turso-sync-off-"));
     setSyncConfig({});
     CONFIG.storagePath = baseDir;
     const dbPath = join(baseDir, "plain.db");
 
-    const libsqlConfigs: unknown[] = [];
-    const manager = new TursoConnectionManager(undefined, undefined, (config) => {
-      libsqlConfigs.push(config);
-      throw new Error("libsql must not be used when sync is disabled");
-    });
+    const manager = new TursoConnectionManager();
 
     try {
       const db = await manager.getConnection(dbPath);
       await db.run(`CREATE TABLE probe (id INTEGER PRIMARY KEY)`);
       expect(await db.get(`SELECT name FROM sqlite_master WHERE name = 'probe'`)).toBeTruthy();
-      expect(libsqlConfigs).toEqual([]);
     } finally {
       await manager.closeAll();
     }
   });
 
-  it("opens via libsql with the mapped config when sync is enabled", async () => {
+  it("opens TursoDb (never LibsqlDb) when sync is enabled, even for the leader", async () => {
     baseDir = mkdtempSync(join(tmpdir(), "turso-sync-on-"));
     setSyncConfig({
       tursoSyncUrl: "libsql://example.turso.io",
@@ -190,39 +164,81 @@ describe("turso connection manager sync dispatch", () => {
     CONFIG.storagePath = baseDir;
     const dbPath = join(baseDir, "replica.db");
 
-    const libsqlConfigs: Array<Record<string, unknown>> = [];
-    const fake = fakeLibsqlClient();
-    const manager = new TursoConnectionManager(
-      () => {
-        throw new Error("turso connect must not run on the sync path");
-      },
-      undefined,
-      (config) => {
-        libsqlConfigs.push(config as unknown as Record<string, unknown>);
-        return fake.client;
-      }
-    );
+    const connects: string[] = [];
+    const manager = new TursoConnectionManager(async (path) => {
+      connects.push(path);
+      // Minimal Turso-like handle; the assertion is that the daily path never
+      // reaches the libsql factory (which no longer exists on the manager).
+      return {
+        async exec() {},
+        async run() {
+          return { changes: 1, lastInsertRowid: 1 };
+        },
+        async get() {
+          return undefined;
+        },
+        async all() {
+          return [];
+        },
+        async batch() {
+          return [];
+        },
+        transactionAsync() {
+          return { immediate: async () => undefined, deferred: async () => undefined };
+        },
+        async close() {},
+      } as never;
+    });
 
     try {
       const db = await manager.getConnection(dbPath);
       expect(typeof db.run).toBe("function");
-      expect(libsqlConfigs).toHaveLength(1);
-      expect(libsqlConfigs[0]).toEqual({
-        url: `file:${dbPath}`,
-        syncUrl: "libsql://example.turso.io",
-        authToken: "token-123",
-        concurrency: 1,
-        syncInterval: 30,
-      });
-      expect(fake.calls).toContain("PRAGMA foreign_keys = ON");
-
+      expect(connects).toEqual([dbPath]);
+    } finally {
       await manager.closeAll();
-      expect(fake.calls).toEqual([
-        "PRAGMA foreign_keys = ON",
-        "sync",
-        "PRAGMA wal_checkpoint(TRUNCATE)",
-        "close",
-      ]);
+    }
+  });
+
+  it("kill switch: unsetting tursoSyncUrl stops sync with no error and keeps local opens working", async () => {
+    baseDir = mkdtempSync(join(tmpdir(), "turso-sync-kill-"));
+    setSyncConfig({
+      tursoSyncUrl: "libsql://example.turso.io",
+      tursoSyncAuthToken: "token-123",
+      tursoSyncIntervalMs: 30_000,
+    });
+    CONFIG.storagePath = baseDir;
+
+    // Simulate another live session already holding leadership so start() is a
+    // pure follower: no network, no libsql, no bootstrap.
+    mkdirSync(syncStateDir(baseDir), { recursive: true });
+    writeFileSync(
+      syncLeaderLockPath(baseDir),
+      JSON.stringify({
+        id: "other-owner",
+        pid: process.pid,
+        timestamp: new Date().toISOString(),
+        operation: "sync-leader",
+      })
+    );
+
+    try {
+      await startTursoSync();
+      expect(getTursoSyncRole()).toBe("follower");
+
+      // Kill switch: remove the URL. No errors, and no sync state remains.
+      setSyncConfig({ tursoSyncAuthToken: undefined, tursoSyncIntervalMs: undefined });
+      await expect(startTursoSync()).resolves.toBeUndefined();
+      expect(getTursoSyncRole()).toBe("disabled");
+    } finally {
+      await resetTursoSyncForTests();
+    }
+
+    // Local-only opens still work after the switch.
+    const manager = new TursoConnectionManager();
+    try {
+      const db = await manager.getConnection(join(baseDir, "after-kill.db"));
+      await db.run(`CREATE TABLE probe (id INTEGER PRIMARY KEY)`);
+      expect(await db.get(`SELECT name FROM sqlite_master WHERE name = 'probe'`)).toBeTruthy();
     } finally {
       await manager.closeAll();
     }
