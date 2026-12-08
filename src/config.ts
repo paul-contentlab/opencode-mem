@@ -235,6 +235,22 @@ interface OpenCodeMemConfig {
    * locked" instead of writing into a divergent WAL. Default true.
    */
   tursoMultiprocessWal?: boolean;
+  /**
+   * Turso Cloud libSQL URL for embedded-replica sync, e.g.
+   * `libsql://<db>-<org>.turso.io`. Optional: sync is enabled only when both
+   * this and `tursoSyncAuthToken` are set.
+   */
+  tursoSyncUrl?: string;
+  /**
+   * Auth token for `tursoSyncUrl`. Secret: prefer `env://VAR` or `file://path`
+   * over a literal in config, and never commit it. Never logged.
+   */
+  tursoSyncAuthToken?: string;
+  /**
+   * Push/pull interval (ms) for embedded-replica sync. Default 60000. Has no
+   * effect unless `tursoSyncUrl` and `tursoSyncAuthToken` are both set.
+   */
+  tursoSyncIntervalMs?: number;
   compaction?: {
     enabled?: boolean;
     memoryLimit?: number;
@@ -319,6 +335,8 @@ const DEFAULTS: Required<
     | "webServerApiToken"
     | "databaseEncryptionKey"
     | "markdownPath"
+    | "tursoSyncUrl"
+    | "tursoSyncAuthToken"
   >
 > & {
   embeddingApiUrl?: string;
@@ -345,6 +363,8 @@ const DEFAULTS: Required<
   webServerApiToken?: string;
   databaseEncryptionKey?: string;
   markdownPath?: string;
+  tursoSyncUrl?: string;
+  tursoSyncAuthToken?: string;
   memory?: {
     defaultScope?: "project" | "all-projects";
   };
@@ -407,6 +427,7 @@ const DEFAULTS: Required<
   autoUpdate: true,
   tursoAutoHeal: true,
   tursoMultiprocessWal: true,
+  tursoSyncIntervalMs: 60_000,
   memory: {
     defaultScope: "project",
   },
@@ -501,6 +522,10 @@ const GLOBAL_ONLY_REMOTE_PROVIDER_FIELDS: ReadonlyArray<keyof OpenCodeMemConfig>
   "memoryProviders",
   "memoryApiUrl",
   "memoryApiKey",
+  // Keep sync endpoint + secret global-only: a project config that overrode the
+  // URL could redirect the global auth token to an attacker-controlled endpoint.
+  "tursoSyncUrl",
+  "tursoSyncAuthToken",
 ];
 
 function assertProjectRemoteProviderConfigIsSafe(projectConfig: OpenCodeMemConfig): void {
@@ -1000,6 +1025,14 @@ const CONFIG_TEMPLATE = `{
   // writing into a divergent WAL. See issue #435.
   "tursoMultiprocessWal": true,
 
+  // Optional Turso Cloud embedded-replica sync. Off by default: storage stays
+  // local unless BOTH the libSQL URL and auth token below are set. Put the
+  // token in an env var or secret store (env://VAR / file://path), not here.
+  // "tursoSyncUrl": "libsql://<db>-<org>.turso.io",
+  // "tursoSyncAuthToken": "env://TURSO_AUTH_TOKEN",
+  // Push/pull interval in ms (default 60000). Only used when sync is enabled.
+  // "tursoSyncIntervalMs": 60000,
+
   // ============================================
   // User Profile System
   // ============================================
@@ -1219,6 +1252,15 @@ export function normalizeEmbeddingDtype(value: unknown): LocalOnnxDtype | undefi
 export function normalizeEmbeddingIdleTimeoutMs(value: number): number {
   if (!Number.isInteger(value) || value < 0) {
     throw new Error(`Invalid embeddingIdleTimeoutMs config: ${String(value)}`);
+  }
+  return value;
+}
+
+export function normalizeTursoSyncIntervalMs(value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(
+      `Invalid tursoSyncIntervalMs config: ${String(value)} (expected a positive integer)`
+    );
   }
   return value;
 }
@@ -1556,6 +1598,27 @@ function buildConfig(fileConfig: OpenCodeMemConfig) {
     );
   }
 
+  const tursoSyncUrl = fileConfig.tursoSyncUrl?.trim() || undefined;
+  // Token may be an env:// / file:// reference like other secrets; resolve it
+  // here so callers never need to. Never log this value.
+  const tursoSyncAuthToken = resolveSecretValue(fileConfig.tursoSyncAuthToken)?.trim() || undefined;
+  const tursoSyncIntervalMs = normalizeTursoSyncIntervalMs(
+    fileConfig.tursoSyncIntervalMs ?? DEFAULTS.tursoSyncIntervalMs
+  );
+  const tursoSyncEnabled = Boolean(tursoSyncUrl && tursoSyncAuthToken);
+  if (Boolean(tursoSyncUrl) !== Boolean(tursoSyncAuthToken)) {
+    const missing = tursoSyncUrl ? "tursoSyncAuthToken" : "tursoSyncUrl";
+    throw new Error(
+      `Turso Cloud sync is not configured: ${missing} is missing. ` +
+        `Set both tursoSyncUrl and tursoSyncAuthToken to enable sync, or neither to keep local-only storage.`
+    );
+  }
+  if (!tursoSyncEnabled && fileConfig.tursoSyncIntervalMs !== undefined) {
+    log(
+      `tursoSyncIntervalMs is set but Turso Cloud sync is disabled; set both tursoSyncUrl and tursoSyncAuthToken to enable it.`
+    );
+  }
+
   const memoryBackend = normalizeMemoryBackend(fileConfig.memoryBackend);
   const markdownPathRaw =
     typeof fileConfig.markdownPath === "string" ? fileConfig.markdownPath.trim() : "";
@@ -1704,6 +1767,9 @@ function buildConfig(fileConfig: OpenCodeMemConfig) {
     autoUpdate: fileConfig.autoUpdate ?? DEFAULTS.autoUpdate,
     tursoAutoHeal: fileConfig.tursoAutoHeal ?? DEFAULTS.tursoAutoHeal,
     tursoMultiprocessWal: fileConfig.tursoMultiprocessWal ?? DEFAULTS.tursoMultiprocessWal,
+    tursoSyncUrl,
+    tursoSyncAuthToken,
+    tursoSyncIntervalMs,
     memory: {
       defaultScope: fileConfig.memory?.defaultScope ?? DEFAULTS.memory.defaultScope,
     },

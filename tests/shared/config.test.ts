@@ -18,6 +18,7 @@ const {
   normalizeAutoCleanupRetentionDays,
   normalizeAutoCaptureMaxContextBytes,
   normalizeEmbeddingIdleTimeoutMs,
+  normalizeTursoSyncIntervalMs,
 } = await import("../../src/config.js");
 
 afterAll(() => {
@@ -122,6 +123,19 @@ describe("config", () => {
       expect(CONFIG.updateOnCaptureEnabled).toBe(false);
       expect(CONFIG.updateOnCaptureSimilarityThreshold).toBe(0.75);
       expect(CONFIG.updateOnCaptureMaxCandidates).toBe(5);
+    });
+
+    it("should keep Turso Cloud sync off by default", () => {
+      expect(CONFIG.tursoSyncUrl).toBeUndefined();
+      expect(CONFIG.tursoSyncAuthToken).toBeUndefined();
+      expect(CONFIG.tursoSyncIntervalMs).toBe(60000);
+    });
+
+    it("should reject invalid Turso sync intervals", () => {
+      expect(normalizeTursoSyncIntervalMs(60000)).toBe(60000);
+      expect(() => normalizeTursoSyncIntervalMs(0)).toThrow(/tursoSyncIntervalMs/);
+      expect(() => normalizeTursoSyncIntervalMs(-1)).toThrow(/tursoSyncIntervalMs/);
+      expect(() => normalizeTursoSyncIntervalMs(1.5)).toThrow(/tursoSyncIntervalMs/);
     });
 
     it("should have boolean toggle settings", () => {

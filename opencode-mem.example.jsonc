@@ -534,6 +534,14 @@
   // writing into a divergent WAL. See issue #435.
   "tursoMultiprocessWal": true,
 
+  // Optional Turso Cloud embedded-replica sync. Off by default: storage stays
+  // local unless BOTH the libSQL URL and auth token below are set. Put the
+  // token in an env var or secret store (env://VAR / file://path), not here.
+  // "tursoSyncUrl": "libsql://<db>-<org>.turso.io",
+  // "tursoSyncAuthToken": "env://TURSO_AUTH_TOKEN",
+  // Push/pull interval in ms (default 60000). Only used when sync is enabled.
+  // "tursoSyncIntervalMs": 60000,
+
   // ============================================
   // User Profile System
   // ============================================

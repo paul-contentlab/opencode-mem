@@ -103,6 +103,22 @@ On macOS and Linux, multiple OpenCode sessions can share the same `storagePath` 
 
 If a shard becomes incompatible (for example after changing `embeddingDimensions`), writes are blocked and the original database is left untouched. Use the Web UI's re-embed migration to build and verify a replacement before it is swapped into place. The previous shard remains available as `<shard>.db.pre-reembed-<pid>-<timestamp>.bak`.
 
+### Optional Turso Cloud sync
+
+Local-only storage is the default. To replicate the store to Turso Cloud, set **both** the embedded-replica URL and an auth token:
+
+```jsonc
+{
+  "tursoSyncUrl": "libsql://<db>-<org>.turso.io",
+  "tursoSyncAuthToken": "env://TURSO_AUTH_TOKEN",
+  "tursoSyncIntervalMs": 60000,
+}
+```
+
+Sync is off unless `tursoSyncUrl` and `tursoSyncAuthToken` are both set; setting `tursoSyncIntervalMs` alone does not enable it and logs a warning. `tursoSyncIntervalMs` defaults to `60000` (60 seconds) and controls how often the embedded replica pushes/pulls. Setting only one of the URL/token pair fails startup with an error naming the missing key.
+
+Treat the auth token as a secret: put it in an environment variable or secret store (`env://VAR` or `file://path`), never in a committed config file. It is never printed in logs. The URL itself is not secret.
+
 ## Schema migrations
 
 Local Turso shards and auxiliary databases (`metadata.db`, `user-prompts.db`, `user-profiles.db`, `ai-sessions.db`) are upgraded with ordered `PRAGMA user_version` migrations in `src/storage/turso/schema-migrations.ts`. Migrations are idempotent: starting the plugin applies only pending versions.
@@ -311,18 +327,19 @@ The plugin creates a full commented template at this path on first startup. For 
 
 Commonly tuned top-level options:
 
-| Option                                                                | Default                         | What it does                                                                                                                        |
-| --------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `storagePath`                                                         | `"~/.opencode-mem/data"`        | Where the memory databases live.                                                                                                    |
-| `webServerEnabled` / `webServerPort` / `webServerHost`                | `true` / `4747` / `"127.0.0.1"` | Web UI server switch, port and bind address.                                                                                        |
-| `autoCaptureEnabled`                                                  | `true`                          | Summarize idle sessions into memories (needs a provider, see [Auto-Capture AI Provider](#auto-capture-ai-provider)).                |
-| `autoCaptureIdleDelayMs` / `autoCaptureIdleResetOnPrompt`             | `10000` / `false`               | Idle wait before that summary runs, and whether returning to the session drops a pending run.                                       |
-| `similarityThreshold` / `maxMemories`                                 | `0.6` / `10`                    | Minimum similarity score and maximum number of results for memory search.                                                           |
-| `injectProfile`                                                       | `true`                          | Inject the user profile (preferences, patterns, workflows) into the AI context.                                                     |
-| `deduplicationEnabled` / `deduplicationSimilarityThreshold`           | `true` / `0.9`                  | Detect and remove duplicate memories.                                                                                               |
-| `autoCleanupEnabled` / `autoCleanupRetentionDays`                     | `true` / `30`                   | At most once a day, delete prompts older than, and memories not updated within, the retention window. Pinned memories are kept.     |
-| `showAutoCaptureToasts` / `showUserProfileToasts` / `showErrorToasts` | `true`                          | Toasts for auto-capture, profile updates and errors.                                                                                |
-| `autoUpdate`                                                          | `true`                          | Clear OpenCode's cached install for a newer same-major npm release (does not stop OpenCode from following `@latest` across majors). |
+| Option                                                                | Default                         | What it does                                                                                                                                           |
+| --------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `storagePath`                                                         | `"~/.opencode-mem/data"`        | Where the memory databases live.                                                                                                                       |
+| `webServerEnabled` / `webServerPort` / `webServerHost`                | `true` / `4747` / `"127.0.0.1"` | Web UI server switch, port and bind address.                                                                                                           |
+| `autoCaptureEnabled`                                                  | `true`                          | Summarize idle sessions into memories (needs a provider, see [Auto-Capture AI Provider](#auto-capture-ai-provider)).                                   |
+| `autoCaptureIdleDelayMs` / `autoCaptureIdleResetOnPrompt`             | `10000` / `false`               | Idle wait before that summary runs, and whether returning to the session drops a pending run.                                                          |
+| `similarityThreshold` / `maxMemories`                                 | `0.6` / `10`                    | Minimum similarity score and maximum number of results for memory search.                                                                              |
+| `injectProfile`                                                       | `true`                          | Inject the user profile (preferences, patterns, workflows) into the AI context.                                                                        |
+| `deduplicationEnabled` / `deduplicationSimilarityThreshold`           | `true` / `0.9`                  | Detect and remove duplicate memories.                                                                                                                  |
+| `autoCleanupEnabled` / `autoCleanupRetentionDays`                     | `true` / `30`                   | At most once a day, delete prompts older than, and memories not updated within, the retention window. Pinned memories are kept.                        |
+| `showAutoCaptureToasts` / `showUserProfileToasts` / `showErrorToasts` | `true`                          | Toasts for auto-capture, profile updates and errors.                                                                                                   |
+| `autoUpdate`                                                          | `true`                          | Clear OpenCode's cached install for a newer same-major npm release (does not stop OpenCode from following `@latest` across majors).                    |
+| `tursoSyncUrl` / `tursoSyncAuthToken` / `tursoSyncIntervalMs`         | unset / unset / `60000`         | Optional Turso Cloud embedded-replica sync; enabled only when URL and token are both set. See [Optional Turso Cloud sync](#optional-turso-cloud-sync). |
 
 Profile context limits are set by `userProfileInjectPreferences` (default `5`), `userProfileInjectPatterns` (`5`), and `userProfileInjectWorkflows` (`3`). These control how many items are injected into the LLM conversation, not how many are displayed in the web UI.
 

@@ -107,6 +107,9 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 // inferred; callers can use <private> for values without a recognizable shape.
 const CREDENTIAL_KEY_NAME = String.raw`(?:[\w]+[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd)`;
 const CREDENTIAL_KEY = new RegExp(`^${CREDENTIAL_KEY_NAME}$`, "i");
+// Keys that are secrets but use camelCase names the pattern above does not
+// recognize (no separator before the credential suffix). Lowercased for lookup.
+const EXTRA_CREDENTIAL_KEYS = new Set(["tursoSyncAuthToken".toLowerCase()]);
 const CREDENTIAL_ASSIGNMENT = new RegExp(
   String.raw`\b(${CREDENTIAL_KEY_NAME}\b["']?\s*[:=]\s*)(["']?)([A-Za-z0-9_+/=-]{8,})\2(?![\w.+/-])`,
   "gi"
@@ -177,6 +180,11 @@ export function sanitizeMemoryContent(content: string): string {
  */
 export function sanitizeMemoryField(key: string, value: unknown): unknown {
   if (typeof value !== "string") return value;
+  // CamelCase config secrets (e.g. tursoSyncAuthToken) do not match
+  // CREDENTIAL_KEY's underscore/space-separated shape, so redact by exact name.
+  if (EXTRA_CREDENTIAL_KEYS.has(key.toLowerCase())) {
+    return "[REDACTED:credential]";
+  }
   if (CREDENTIAL_KEY.test(key) && isCredentialLiteral(value)) {
     return "[REDACTED:credential]";
   }
