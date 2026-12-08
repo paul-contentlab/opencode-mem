@@ -13,7 +13,13 @@ export const SYNC_ROUND_FILE_TIMEOUT_MS = 30_000;
 function listDbFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
-    .filter((name) => name.endsWith(".db") && !name.includes(".bak") && !name.includes(".tmp"))
+    .filter(
+      (name) =>
+        name.endsWith(".db") &&
+        !name.startsWith(".") &&
+        !name.includes(".bak") &&
+        !name.includes(".tmp")
+    )
     .map((name) => join(dir, name));
 }
 
@@ -77,6 +83,8 @@ export interface SyncRoundDeps {
   buildClientConfig(dbPath: string): Config;
   /** Injectable client factory (`createClient` in production, fake in tests). */
   createClient(config: Config): Client;
+  /** Optional row-level SQL sync override (replaces frame-level embedded replica sync). */
+  syncFile?(dbPath: string): Promise<void>;
   /** Override candidate discovery (tests / bootstrap ordering). */
   candidateDbs?: string[];
   fileTimeoutMs?: number;
@@ -156,21 +164,26 @@ export async function runSyncRound(
       }
 
       try {
-        // The libsql client must be the only engine touching this file.
-        await deps.closeHandle(dbPath);
-        const db = new LibsqlDb(deps.createClient(deps.buildClientConfig(dbPath)), {
-          syncOnClose: false,
-          checkpointOnClose: false,
-          syncTimeoutMs: deps.fileTimeoutMs ?? SYNC_ROUND_FILE_TIMEOUT_MS,
-        });
-        try {
-          // Follower readers may hold `-wal` open through `-tshm`; never let
-          // this client checkpoint or truncate it behind them.
-          await db.execute("PRAGMA wal_autocheckpoint = 0");
-          await db.sync({ timeoutMs: deps.fileTimeoutMs ?? SYNC_ROUND_FILE_TIMEOUT_MS });
+        if (deps.syncFile) {
+          await deps.syncFile(dbPath);
           result.synced += 1;
-        } finally {
-          await db.close();
+        } else {
+          // The libsql client must be the only engine touching this file.
+          await deps.closeHandle(dbPath);
+          const db = new LibsqlDb(deps.createClient(deps.buildClientConfig(dbPath)), {
+            syncOnClose: false,
+            checkpointOnClose: false,
+            syncTimeoutMs: deps.fileTimeoutMs ?? SYNC_ROUND_FILE_TIMEOUT_MS,
+          });
+          try {
+            // Follower readers may hold `-wal` open through `-tshm`; never let
+            // this client checkpoint or truncate it behind them.
+            await db.execute("PRAGMA wal_autocheckpoint = 0");
+            await db.sync({ timeoutMs: deps.fileTimeoutMs ?? SYNC_ROUND_FILE_TIMEOUT_MS });
+            result.synced += 1;
+          } finally {
+            await db.close();
+          }
         }
       } catch (error) {
         if (isTursoLockOwnershipLostError(error)) {

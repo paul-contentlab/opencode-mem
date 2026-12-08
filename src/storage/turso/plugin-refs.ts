@@ -11,37 +11,64 @@
  * copy from closing, leaving stale -shm/-tshm handles mapped while the new
  * engine opens the same paths.
  *
- * Crossing package copies is handled separately by `plugin-generation.ts`: the
- * new copy waits for the previous copy to finish closing storage before the
- * first claim (0→1) proceeds.
+ * Crossing package copies is handled separately by `plugin-generation.ts`:
+ * - Sibling locations from the same package install share a generation and do
+ *   not block each other.
+ * - A newer package install waits (bounded) for the previous install to finish
+ *   closing storage before its first claim (0→1) proceeds.
  *
  * Kept free of manager imports so `index.ts` can retain without pulling the
  * full Turso lifecycle graph at module load.
  */
-import { beginPluginGeneration, endPluginGeneration } from "./plugin-generation.js";
+import {
+  beginPluginGeneration,
+  normalizePackageKey,
+  type PluginGenerationLease,
+} from "./plugin-generation.js";
 
 type PluginTursoRefs = { count: number };
 
 const pluginTursoRefsState: PluginTursoRefs = { count: 0 };
+const PLUGIN_PACKAGE_KEY = normalizePackageKey(import.meta.url);
 
-/** True after this module copy took the process-wide generation slot. */
-let generationHeld = false;
+/** Active generation lease held by this module copy while refs.count > 0. */
+let generationLease: PluginGenerationLease | null = null;
+
+/** Coalesces concurrent 0→1 claims within the same module evaluation. */
+let claimInFlight: Promise<boolean> | null = null;
 
 function pluginTursoRefs(): PluginTursoRefs {
   return pluginTursoRefsState;
 }
 
 /**
- * Claim a lease, waiting for any previous package copy to release storage when
- * this is the first live instance of the current module evaluation.
+ * Claim a lease, joining any live sibling location of the same package install
+ * or waiting for a previous package install to release storage when this is the
+ * first live instance of the current module evaluation.
+ *
+ * @returns `{ joinedExisting }` — true when another location of this package is
+ *   already live in this process (so cross-process storage handoff can be skipped).
  */
-export async function claimPluginTurso(): Promise<void> {
+export async function claimPluginTurso(): Promise<{ joinedExisting: boolean }> {
   const refs = pluginTursoRefs();
-  if (refs.count === 0) {
-    await beginPluginGeneration();
-    generationHeld = true;
+  if (refs.count > 0) {
+    refs.count += 1;
+    return { joinedExisting: true };
   }
+
+  if (!claimInFlight) {
+    claimInFlight = (async () => {
+      const lease = await beginPluginGeneration(PLUGIN_PACKAGE_KEY);
+      generationLease = lease;
+      return lease.joinedExisting;
+    })().finally(() => {
+      claimInFlight = null;
+    });
+  }
+
+  const joinedExisting = await claimInFlight;
   refs.count += 1;
+  return { joinedExisting };
 }
 
 /**
@@ -69,9 +96,9 @@ export function releasePluginTursoLease(): boolean {
 
 /** After the pool is closed, release the process-wide generation handoff. */
 export function releasePluginGenerationIfHeld(): void {
-  if (!generationHeld) return;
-  generationHeld = false;
-  endPluginGeneration();
+  const lease = generationLease;
+  generationLease = null;
+  lease?.release();
 }
 
 /** Current live plugin-instance lease count (test / diagnostics). */
@@ -82,5 +109,6 @@ export function pluginTursoRefCount(): number {
 /** Reset lease count without touching connections (tests). */
 export function resetPluginTursoRefsForTests(): void {
   pluginTursoRefs().count = 0;
-  generationHeld = false;
+  generationLease = null;
+  claimInFlight = null;
 }

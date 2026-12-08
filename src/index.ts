@@ -451,8 +451,8 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
   // (#443). claimPluginTurso waits for a previous 3.x package copy; the exclusive
   // storage probe also covers a 2.x→3.x hot-reload where the old copy never
   // registered the generation gate.
-  await claimPluginTurso();
-  if (isConfigured()) {
+  const { joinedExisting } = await claimPluginTurso();
+  if (isConfigured() && !joinedExisting) {
     await waitForExclusiveStorageAccess();
   }
 

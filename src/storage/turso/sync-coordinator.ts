@@ -1,13 +1,13 @@
 import {
   createClient,
   type Client,
-  type Config,
+  type InStatement,
   type InValue,
   type ResultSet as LibsqlResultSet,
 } from "@libsql/client";
 import { connect } from "@tursodatabase/database";
 import { existsSync, mkdirSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { CONFIG } from "../../config.js";
 import { log, safeLog } from "../../shared/logger.js";
 import {
@@ -18,7 +18,6 @@ import {
   type TursoSyncSettings,
   tursoConnectionManager,
 } from "./connection-manager.js";
-import { LibsqlDb } from "./libsql-db.js";
 import { TursoDb, type SqlValue } from "./turso-db.js";
 import { acquireTursoOperationLock, isTursoLockOwnershipLostError } from "./operation-lock.js";
 import { copySqliteDatabase, withSqliteFileLockRetry } from "./sqlite-handle-release.js";
@@ -75,7 +74,6 @@ const SYNC_AFTER_WRITE_DEBOUNCE_MS = 1_500;
 const SYNC_MIN_ROUND_SPACING_MS = 5_000;
 const FINAL_PUSH_BUDGET_MS = 2_000;
 const LEADER_HEARTBEAT_MS = 30_000;
-const SYNC_BOOTSTRAP_TIMEOUT_MS = 60_000;
 
 interface SyncRuntimeState {
   started: boolean;
@@ -89,6 +87,44 @@ interface SyncRuntimeState {
   inFlight: Promise<SyncRoundResult | null> | null;
   lastRoundAt: number;
   observerInstalled: boolean;
+}
+
+const SYNC_OWNERS_KEY = Symbol.for("opencode-mem.turso.syncOwners");
+const MODULE_SYNC_OWNER = Symbol("opencode-mem.turso.syncOwner");
+
+function processSyncOwners(): Map<string, symbol> {
+  const g = globalThis as typeof globalThis & {
+    [SYNC_OWNERS_KEY]?: Map<string, symbol>;
+  };
+  if (!g[SYNC_OWNERS_KEY]) {
+    g[SYNC_OWNERS_KEY] = new Map<string, symbol>();
+  }
+  return g[SYNC_OWNERS_KEY];
+}
+
+function claimProcessSyncOwner(storagePath: string): boolean {
+  const owners = processSyncOwners();
+  const existing = owners.get(storagePath);
+  if (existing && existing !== MODULE_SYNC_OWNER) {
+    return false;
+  }
+  owners.set(storagePath, MODULE_SYNC_OWNER);
+  return true;
+}
+
+function releaseProcessSyncOwner(storagePath?: string): void {
+  const owners = processSyncOwners();
+  if (storagePath !== undefined) {
+    if (owners.get(storagePath) === MODULE_SYNC_OWNER) {
+      owners.delete(storagePath);
+    }
+    return;
+  }
+  for (const [key, owner] of owners.entries()) {
+    if (owner === MODULE_SYNC_OWNER) {
+      owners.delete(key);
+    }
+  }
 }
 
 const state: SyncRuntimeState = {
@@ -128,12 +164,65 @@ function isoStamp(now: Date = new Date()): string {
   return now.toISOString().replace(/[:.]/g, "-");
 }
 
+const LOCAL_ONLY_TABLES = new Set(["shard_metadata", "shards", "profile_learning_lock"]);
+const SHARD_FILENAME_RE = /^(project|user)_([^_]+)_shard_\d+\.db$/;
+const REMOTE_BATCH_SIZE = 50;
+
+/** Derive `opencode_<scope>_<hash>` container_tag for shard DB filenames, or null for aux DBs. */
+export function shardContainerTagForPath(dbPath: string): string | null {
+  const match = SHARD_FILENAME_RE.exec(basename(dbPath));
+  if (!match) return null;
+  return `opencode_${match[1]}_${match[2]}`;
+}
+
+function toRemoteValue(value: unknown): InValue {
+  if (value === null || value === undefined) return null;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return value as InValue;
+}
+
+function toLocalValue(value: unknown): SqlValue {
+  if (value === null || value === undefined) return null;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof Uint8Array) return value;
+  return value as SqlValue;
+}
+
+function toCreateTableIfNotExists(sql: string): string {
+  return sql.replace(/^CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)/i, "CREATE TABLE IF NOT EXISTS ");
+}
+
+function orderTablesForSync(tables: string[]): string[] {
+  // Ensure parent tables are created/synced before FK child tables.
+  const rank = (name: string): number => {
+    switch (name) {
+      case "user_profiles":
+      case "ai_sessions":
+      case "user_prompts":
+        return 0;
+      case "user_profile_changelogs":
+      case "ai_messages":
+      case "pending_capture_evidence":
+        return 2;
+      default:
+        return 1;
+    }
+  };
+  return [...tables].sort((a, b) => {
+    const r = rank(a) - rank(b);
+    return r !== 0 ? r : a.localeCompare(b);
+  });
+}
+
 function valueKey(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (typeof value === "bigint") return `bigint:${value.toString()}`;
-  if (value instanceof Uint8Array) return `u8:${Buffer.from(value).toString("base64")}`;
+  if (value instanceof Uint8Array) return `bytes:${Buffer.from(value).toString("base64")}`;
   if (value instanceof ArrayBuffer) {
-    return `ab:${Buffer.from(new Uint8Array(value)).toString("base64")}`;
+    return `bytes:${Buffer.from(new Uint8Array(value)).toString("base64")}`;
   }
   return `${typeof value}:${String(value)}`;
 }
@@ -154,9 +243,9 @@ function libsqlRows(result: LibsqlResultSet): RowRecord[] {
 
 async function listTablesVia(exec: (sql: string) => Promise<RowRecord[]>): Promise<string[]> {
   const rows = await exec(
-    `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY name`
   );
-  return rows.map((row) => String(row.name));
+  return rows.map((row) => String(row.name)).filter((name) => !LOCAL_ONLY_TABLES.has(name));
 }
 
 async function countsVia(
@@ -175,13 +264,6 @@ async function countsVia(
   return counts;
 }
 
-function libsqlFileConfig(dbPath: string): Config {
-  const encryption = resolveDatabaseEncryption();
-  const config: Config = { url: `file:${dbPath}`, concurrency: 1 };
-  if (encryption?.hexkey) config.encryptionKey = encryption.hexkey;
-  return config;
-}
-
 async function openTursoHandle(dbPath: string): Promise<TursoDb> {
   const encryption = resolveDatabaseEncryption();
   return new TursoDb(await connect(dbPath, buildConnectOptions(encryption)));
@@ -192,27 +274,35 @@ async function tursoTableCounts(db: TursoDb): Promise<TableCounts> {
   return countsVia((sql) => db.all(sql), tables);
 }
 
-async function libsqlFileCounts(dbPath: string): Promise<TableCounts> {
-  const client = createClient(libsqlFileConfig(dbPath));
-  try {
-    const tables = await listTablesVia(async (sql) => libsqlRows(await client.execute(sql)));
-    return countsVia(async (sql) => libsqlRows(await client.execute(sql)), tables);
-  } finally {
-    client.close();
-  }
-}
-
 function remoteClient(settings: TursoSyncSettings): Client {
   return createClient({ url: settings.url, authToken: settings.authToken });
 }
 
 async function remoteCountsFor(
   settings: TursoSyncSettings,
+  dbPath: string,
   tables: string[]
 ): Promise<TableCounts> {
   const client = remoteClient(settings);
+  const shardTag = shardContainerTagForPath(dbPath);
+  const counts: TableCounts = {};
   try {
-    return await countsVia(async (sql) => libsqlRows(await client.execute(sql)), tables);
+    for (const table of tables) {
+      try {
+        const res =
+          table === "memories" && shardTag
+            ? await client.execute({
+                sql: `SELECT COUNT(*) AS count FROM ${quoteIdent(table)} WHERE "container_tag" = ?`,
+                args: [shardTag],
+              })
+            : await client.execute(`SELECT COUNT(*) AS count FROM ${quoteIdent(table)}`);
+        const rows = libsqlRows(res);
+        counts[table] = Number(rows[0]?.count ?? 0);
+      } catch {
+        counts[table] = 0;
+      }
+    }
+    return counts;
   } finally {
     client.close();
   }
@@ -253,72 +343,62 @@ function createBootstrapOps(storagePath: string, settings: TursoSyncSettings): S
     },
 
     async verifyBackup(backupPath, expected) {
-      const tables = Object.keys(expected);
-      const actual = await libsqlFileCounts(backupPath);
-      for (const table of tables) {
-        if (Number(actual[table] ?? 0) !== Number(expected[table] ?? 0)) {
-          throw new Error(
-            `Turso sync backup verification failed for ${backupPath}: ` +
-              `${table} has ${actual[table] ?? 0} rows, expected ${expected[table] ?? 0}`
-          );
-        }
-      }
-    },
-
-    async smokeTest(dbPath, expected) {
-      const client = createClient(libsqlFileConfig(dbPath));
+      const db = await openTursoHandle(backupPath);
       try {
-        await client.execute("SELECT 1");
         const tables = Object.keys(expected);
-        const actual = await countsVia(
-          async (sql) => libsqlRows(await client.execute(sql)),
-          tables
-        );
+        const actual = await countsVia((sql) => db.all(sql), tables);
         for (const table of tables) {
           if (Number(actual[table] ?? 0) !== Number(expected[table] ?? 0)) {
             throw new Error(
-              `Turso sync libsql smoke test failed for ${dbPath}: ` +
+              `Turso sync backup verification failed for ${backupPath}: ` +
                 `${table} has ${actual[table] ?? 0} rows, expected ${expected[table] ?? 0}`
             );
           }
         }
       } finally {
-        client.close();
+        await db.close();
       }
     },
 
-    readRemoteCounts(dbPath, tables) {
-      return remoteCountsFor(settings, tables);
-    },
-
-    async bootstrapSync(dbPath) {
-      await closeHandle(dbPath);
-      const config = buildLibsqlClientConfig({
-        dbPath,
-        encryption: resolveDatabaseEncryption(),
-        // No automatic interval: the leader drives every round explicitly.
-        sync: { url: settings.url, authToken: settings.authToken },
-      });
-      const db = new LibsqlDb(createClient(config), {
-        syncOnClose: false,
-        checkpointOnClose: false,
-        syncTimeoutMs: SYNC_BOOTSTRAP_TIMEOUT_MS,
-      });
+    async smokeTest(dbPath, expected) {
+      const db = await openTursoHandle(dbPath);
       try {
-        await db.execute("PRAGMA wal_autocheckpoint = 0");
-        await db.sync({ timeoutMs: SYNC_BOOTSTRAP_TIMEOUT_MS });
-        return await countsVia((sql) => db.all(sql), await listTablesVia((sql) => db.all(sql)));
+        await db.all("SELECT 1");
+        const tables = Object.keys(expected);
+        const actual = await countsVia((sql) => db.all(sql), tables);
+        for (const table of tables) {
+          if (Number(actual[table] ?? 0) !== Number(expected[table] ?? 0)) {
+            throw new Error(
+              `Turso sync smoke test failed for ${dbPath}: ` +
+                `${table} has ${actual[table] ?? 0} rows, expected ${expected[table] ?? 0}`
+            );
+          }
+        }
       } finally {
         await db.close();
       }
     },
 
+    readRemoteCounts(dbPath, tables) {
+      return remoteCountsFor(settings, dbPath, tables);
+    },
+
+    async bootstrapSync(dbPath) {
+      return syncFileViaSql({
+        dbPath,
+        settings,
+        closeHandle,
+        allowLocalWinsOnTie: true,
+      });
+    },
+
     async reconcileDiverged(dbPath, remoteBefore) {
-      return reconcileDivergedFile({
+      return syncFileViaSql({
         dbPath,
         settings,
         expectedTables: Object.keys(remoteBefore),
         closeHandle,
+        allowLocalWinsOnTie: true,
       });
     },
 
@@ -332,48 +412,95 @@ function createBootstrapOps(storagePath: string, settings: TursoSyncSettings): S
   };
 }
 
-interface ReconcileParams {
+interface SyncFileSqlParams {
   dbPath: string;
   settings: TursoSyncSettings;
-  expectedTables: string[];
+  expectedTables?: string[];
   closeHandle: (dbPath: string) => Promise<void>;
+  allowLocalWinsOnTie?: boolean;
+}
+
+function pickWinnerRow(
+  table: string,
+  columns: string[],
+  localRow: RowRecord,
+  remoteRow: RowRecord,
+  allowLocalWinsOnTie: boolean
+): "local" | "remote" | "conflict" {
+  if (columns.includes("updated_at")) {
+    const localUpdated = Number(localRow.updated_at ?? 0);
+    const remoteUpdated = Number(remoteRow.updated_at ?? 0);
+    if (remoteUpdated > localUpdated) return "remote";
+    if (localUpdated > remoteUpdated) return "local";
+    return allowLocalWinsOnTie ? "local" : "conflict";
+  }
+
+  if (columns.includes("last_analyzed_at")) {
+    const localAnalyzed = Number(localRow.last_analyzed_at ?? 0);
+    const remoteAnalyzed = Number(remoteRow.last_analyzed_at ?? 0);
+    if (remoteAnalyzed > localAnalyzed) return "remote";
+    if (localAnalyzed > remoteAnalyzed) return "local";
+    const localVersion = Number(localRow.version ?? 0);
+    const remoteVersion = Number(remoteRow.version ?? 0);
+    if (remoteVersion > localVersion) return "remote";
+    if (localVersion > remoteVersion) return "local";
+    return allowLocalWinsOnTie ? "local" : "conflict";
+  }
+
+  if (table === "user_prompts") {
+    const score = (row: RowRecord) =>
+      (Number(row.captured ?? 0) > 0 ? 4 : 0) +
+      (Number(row.user_learning_captured ?? 0) > 0 ? 2 : 0) +
+      (row.linked_memory_id ? 2 : 0) +
+      Number(row.capture_attempts ?? 0);
+    const localScore = score(localRow);
+    const remoteScore = score(remoteRow);
+    if (remoteScore > localScore) return "remote";
+    if (localScore > remoteScore) return "local";
+    return allowLocalWinsOnTie ? "local" : "conflict";
+  }
+
+  return allowLocalWinsOnTie ? "local" : "conflict";
+}
+
+async function flushRemoteBatch(remote: Client, batch: InStatement[]): Promise<void> {
+  if (batch.length === 0) return;
+  for (let i = 0; i < batch.length; i += REMOTE_BATCH_SIZE) {
+    await remote.batch(batch.slice(i, i + REMOTE_BATCH_SIZE), "write");
+  }
 }
 
 /**
- * Last-writer-wins reconcile for a re-enabled store whose cloud database is
- * already non-empty and has no seed marker (section 4).
+ * Row-level bidirectional SQL sync between one local `.db` file and the single
+ * shared Turso Cloud database.
  *
- * Tables keyed by `id` (or any PK) compare `updated_at`; newer wins, local-only
- * rows push, remote-only rows pull. Tables without `updated_at` can be unioned
- * by primary key, but a same-key/different-row conflict aborts instead of
- * guessing — losing a row is worse than asking for a manual resolve.
+ * - Each aux DB owns distinct table names (`user_profiles`, `ai_sessions`,
+ *   `user_prompts`, `tag_labels`, `skills`, etc.).
+ * - Project/user shards share one unified `memories` vector table (`F32_BLOB`)
+ *   in Turso Cloud, scoped by `container_tag` so each shard only pulls its own
+ *   rows.
+ * - Local-only bookkeeping tables (`shard_metadata`, `shards`,
+ *   `profile_learning_lock`) are excluded via `listTablesVia`.
  */
-async function reconcileDivergedFile(params: ReconcileParams): Promise<TableCounts> {
-  const { dbPath, settings, expectedTables, closeHandle } = params;
+async function syncFileViaSql(params: SyncFileSqlParams): Promise<TableCounts> {
+  const { dbPath, settings, expectedTables = [], closeHandle, allowLocalWinsOnTie = true } = params;
   await closeHandle(dbPath);
   const local = await openTursoHandle(dbPath);
   const remote = remoteClient(settings);
+  const shardTag = shardContainerTagForPath(dbPath);
 
-  const getCreateSql = async (
-    exec: (sql: string, args?: string[]) => Promise<RowRecord[]>,
-    table: string
-  ): Promise<string | null> => {
-    const rows = await exec(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, [
-      table,
-    ]);
+  const getLocalCreateSql = async (table: string): Promise<string | null> => {
+    const rows = await local.all(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
+      [table]
+    );
     const sql = rows[0]?.sql;
     return typeof sql === "string" ? sql : null;
   };
 
   try {
     const localTables = await listTablesVia((sql) => local.all(sql));
-    let remoteTables: string[] = [];
-    try {
-      remoteTables = await listTablesVia(async (sql) => libsqlRows(await remote.execute(sql)));
-    } catch {
-      remoteTables = [];
-    }
-    const tables = [...new Set([...localTables, ...remoteTables, ...expectedTables])];
+    const tables = orderTablesForSync([...new Set([...localTables, ...expectedTables])]);
 
     for (const table of tables) {
       let localInfo: RowRecord[];
@@ -382,69 +509,50 @@ async function reconcileDivergedFile(params: ReconcileParams): Promise<TableCoun
       } catch {
         localInfo = [];
       }
-      if (localInfo.length === 0) {
-        const createSql = await getCreateSql(
-          async (sql, args) => libsqlRows(await remote.execute({ sql, args })),
-          table
-        );
-        if (!createSql) continue;
-        await local.execute(String(createSql));
-        localInfo = await local.all(`PRAGMA table_info(${quoteIdent(table)})`);
-      }
+      if (localInfo.length === 0) continue;
 
       const columns = localInfo.map((row) => String(row.name));
       const keyColumns = localInfo
         .filter((row) => Number(row.pk) > 0)
         .sort((a, b) => Number(a.pk) - Number(b.pk))
         .map((row) => String(row.name));
-      const hasUpdatedAt = columns.includes("updated_at");
+      if (keyColumns.length === 0) continue;
 
+      const isScopedMemories = table === "memories" && shardTag !== null;
       let remoteRows: RowRecord[] = [];
       let remoteHasTable = true;
       try {
-        remoteRows = libsqlRows(await remote.execute(`SELECT * FROM ${quoteIdent(table)}`));
+        const res = isScopedMemories
+          ? await remote.execute({
+              sql: `SELECT * FROM ${quoteIdent(table)} WHERE "container_tag" = ?`,
+              args: [shardTag],
+            })
+          : await remote.execute(`SELECT * FROM ${quoteIdent(table)}`);
+        remoteRows = libsqlRows(res);
       } catch {
         remoteHasTable = false;
       }
+
       if (!remoteHasTable) {
-        const createSql = await getCreateSql(
-          (sql, args) => (args ? local.all(sql, args) : local.all(sql)),
-          table
-        );
+        const createSql = await getLocalCreateSql(table);
         if (createSql) {
-          await remote.execute(String(createSql));
+          await remote.execute(toCreateTableIfNotExists(createSql));
+          if (table === "memories") {
+            await remote.execute(
+              `CREATE INDEX IF NOT EXISTS idx_memories_container_tag ON "memories" ("container_tag")`
+            );
+          }
           remoteRows = [];
         }
       }
-      const localRows = await local.all(`SELECT * FROM ${quoteIdent(table)}`);
-      if (keyColumns.length === 0) {
-        if (localRows.length !== remoteRows.length) {
-          throw new Error(
-            `Turso sync reconcile cannot merge ${table} in ${dbPath}: no primary key and ` +
-              `row counts differ (local ${localRows.length}, remote ${remoteRows.length}).`
-          );
-        }
-        continue;
-      }
 
-      const insertLocal = async (row: RowRecord) => {
-        const values = columns.map((column) => (row[column] ?? null) as SqlValue);
-        await local.run(
-          `INSERT OR REPLACE INTO ${quoteIdent(table)} (${columns
-            .map(quoteIdent)
-            .join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
-          values
-        );
-      };
-      const insertRemote = async (row: RowRecord) => {
-        const values = columns.map((column) => (row[column] ?? null) as InValue);
-        await remote.execute({
-          sql: `INSERT OR REPLACE INTO ${quoteIdent(table)} (${columns
-            .map(quoteIdent)
-            .join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
-          args: values,
-        });
-      };
+      const localRows = await local.all(`SELECT * FROM ${quoteIdent(table)}`);
+      const upsertSql = `INSERT OR REPLACE INTO ${quoteIdent(table)} (${columns
+        .map(quoteIdent)
+        .join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`;
+
+      const remoteBatch: InStatement[] = [];
+      const localPulls: RowRecord[] = [];
 
       const localMap = new Map(localRows.map((row) => [rowKey(row, keyColumns), row]));
       const remoteMap = new Map(remoteRows.map((row) => [rowKey(row, keyColumns), row]));
@@ -454,34 +562,45 @@ async function reconcileDivergedFile(params: ReconcileParams): Promise<TableCoun
         const localRow = localMap.get(key);
         const remoteRow = remoteMap.get(key);
         if (localRow && !remoteRow) {
-          await insertRemote(localRow);
+          remoteBatch.push({
+            sql: upsertSql,
+            args: columns.map((column) => toRemoteValue(localRow[column])),
+          });
           continue;
         }
         if (!localRow && remoteRow) {
-          await insertLocal(remoteRow);
+          localPulls.push(remoteRow);
           continue;
         }
         if (!localRow || !remoteRow) continue;
 
-        if (hasUpdatedAt) {
-          const localUpdated = Number(localRow.updated_at ?? 0);
-          const remoteUpdated = Number(remoteRow.updated_at ?? 0);
-          if (remoteUpdated > localUpdated) {
-            await insertLocal(remoteRow);
-          } else if (localUpdated > remoteUpdated) {
-            await insertRemote(localRow);
-          }
-          continue;
-        }
-
         const localSignature = columns.map((column) => valueKey(localRow[column])).join("\u0000");
         const remoteSignature = columns.map((column) => valueKey(remoteRow[column])).join("\u0000");
-        if (localSignature !== remoteSignature) {
+        if (localSignature === remoteSignature) continue;
+
+        const winner = pickWinnerRow(table, columns, localRow, remoteRow, allowLocalWinsOnTie);
+        if (winner === "remote") {
+          localPulls.push(remoteRow);
+        } else if (winner === "local") {
+          remoteBatch.push({
+            sql: upsertSql,
+            args: columns.map((column) => toRemoteValue(localRow[column])),
+          });
+        } else {
           throw new Error(
             `Turso sync reconcile cannot merge ${table} in ${dbPath}: key ${key} differs and ` +
               `the table has no updated_at column. Resolve the conflict manually.`
           );
         }
+      }
+
+      await flushRemoteBatch(remote, remoteBatch);
+
+      for (const row of localPulls) {
+        await local.run(
+          upsertSql,
+          columns.map((column) => toLocalValue(row[column]))
+        );
       }
     }
 
@@ -490,18 +609,19 @@ async function reconcileDivergedFile(params: ReconcileParams): Promise<TableCoun
     try {
       await local.close();
     } catch {
-      // ignore close failures during reconcile
+      // ignore close failures during sync
     }
     remote.close();
   }
 }
 
 function makeRoundDeps(lease: SyncLeaderLease, settings: TursoSyncSettings): SyncRoundDeps {
+  const closeHandle = (dbPath: string) => tursoConnectionManager.closeConnection(dbPath);
   return {
     storagePath: CONFIG.storagePath,
     settings,
     leader: lease,
-    closeHandle: (dbPath) => tursoConnectionManager.closeConnection(dbPath),
+    closeHandle,
     buildClientConfig: (dbPath) =>
       buildLibsqlClientConfig({
         dbPath,
@@ -510,6 +630,14 @@ function makeRoundDeps(lease: SyncLeaderLease, settings: TursoSyncSettings): Syn
         sync: { url: settings.url, authToken: settings.authToken },
       }),
     createClient,
+    syncFile: async (dbPath) => {
+      await syncFileViaSql({
+        dbPath,
+        settings,
+        closeHandle,
+        allowLocalWinsOnTie: true,
+      });
+    },
     fileTimeoutMs: SYNC_ROUND_FILE_TIMEOUT_MS,
     logger: log,
   };
@@ -716,6 +844,10 @@ export async function startTursoSync(): Promise<void> {
 
   if (state.started) await stopTursoSync();
 
+  if (!claimProcessSyncOwner(CONFIG.storagePath)) {
+    return;
+  }
+
   state.started = true;
   state.suspended = false;
   state.settings = settings;
@@ -782,6 +914,7 @@ export async function stopTursoSync(): Promise<void> {
     state.observerInstalled = false;
   }
   resetTursoSyncRole();
+  releaseProcessSyncOwner();
 }
 
 /**
@@ -800,6 +933,7 @@ export function releaseTursoSyncLeadershipSync(): void {
   releaseSyncLeadershipSync(state.leadership);
   state.leadership = null;
   resetTursoSyncRole();
+  releaseProcessSyncOwner();
 }
 
 /**
