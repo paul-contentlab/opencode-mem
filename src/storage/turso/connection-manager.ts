@@ -1,3 +1,4 @@
+import { createClient, type Client, type Config } from "@libsql/client";
 import { connect, type Database } from "@tursodatabase/database";
 import type { DatabaseOpts, EncryptionOpts } from "@tursodatabase/database-common";
 import { existsSync, mkdirSync } from "node:fs";
@@ -5,6 +6,7 @@ import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
 import { CONFIG } from "../../config.js";
 import { log, safeLog } from "../../shared/logger.js";
 import { collectReleasedSqliteHandles } from "./sqlite-handle-release.js";
+import { LibsqlDb } from "./libsql-db.js";
 import { TursoDb } from "./turso-db.js";
 import { resolveOrCreateDatabaseEncryptionKey } from "./encryption-key.js";
 import {
@@ -68,6 +70,93 @@ export function buildConnectOptions(encryption?: EncryptionOpts | null): Databas
   return opts;
 }
 
+/**
+ * Turso Cloud embedded-replica settings, read defensively from CONFIG so this
+ * module keeps working before/after the config keys land upstream.
+ */
+export interface TursoSyncSettings {
+  url: string;
+  authToken: string;
+  intervalMs?: number;
+}
+
+type TursoSyncConfigShape = {
+  tursoSyncUrl?: unknown;
+  tursoSyncAuthToken?: unknown;
+  tursoSyncIntervalMs?: unknown;
+};
+
+function normalizeSyncIntervalMs(value: unknown): number | undefined {
+  const numeric = typeof value === "string" ? Number(value.trim()) : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric <= 0) {
+    return undefined;
+  }
+  return numeric;
+}
+
+/**
+ * Sync is disabled unless both the URL and the auth token are non-empty
+ * strings. A half-configured pair must never silently switch storage engines.
+ */
+export function resolveTursoSyncSettings(
+  config: TursoSyncConfigShape = CONFIG as unknown as TursoSyncConfigShape
+): TursoSyncSettings | null {
+  const rawUrl = config.tursoSyncUrl;
+  const rawToken = config.tursoSyncAuthToken;
+  if (typeof rawUrl !== "string" || typeof rawToken !== "string") return null;
+  const url = rawUrl.trim();
+  const authToken = rawToken.trim();
+  if (!url || !authToken) return null;
+  return { url, authToken, intervalMs: normalizeSyncIntervalMs(config.tursoSyncIntervalMs) };
+}
+
+export function isTursoSyncEnabled(
+  config: TursoSyncConfigShape = CONFIG as unknown as TursoSyncConfigShape
+): boolean {
+  return resolveTursoSyncSettings(config) !== null;
+}
+
+export interface BuildLibsqlConfigParams {
+  dbPath: string;
+  encryption?: EncryptionOpts | null;
+  sync: TursoSyncSettings;
+}
+
+/**
+ * `@libsql/client` config for an embedded replica. `syncInterval` is in
+ * seconds (see `@libsql/core` Config docs) while the plugin config exposes
+ * milliseconds, so convert here. libsql has no per-cipher option: it uses its
+ * native default cipher, so only the hex key is forwarded.
+ */
+export function buildLibsqlClientConfig({
+  dbPath,
+  encryption,
+  sync,
+}: BuildLibsqlConfigParams): Config {
+  const config: Config = {
+    url: `file:${dbPath}`,
+    syncUrl: sync.url,
+    authToken: sync.authToken,
+    // Embedded replicas are single-connection by design; keep the pool at one.
+    concurrency: 1,
+  };
+  if (sync.intervalMs !== undefined) {
+    config.syncInterval = sync.intervalMs / 1000;
+  }
+  if (encryption?.hexkey) {
+    // @libsql/client accepts `encryptionKey` together with `syncUrl` for a
+    // `file:` replica: sqlite3.js forwards both to the native pool and only
+    // rejects `:memory:` + syncUrl. The plugin's `cipher` choice has no libsql
+    // Config equivalent, so the client's native default cipher applies.
+    // TODO(turso-sync): verify encrypted-frame replication end-to-end against a
+    // real Turso Cloud database — this environment has no credentials.
+    config.encryptionKey = encryption.hexkey;
+  }
+  return config;
+}
+
+export type LibsqlClientFactory = (config: Config) => Client;
+
 export function resolveDatabaseEncryption(): EncryptionOpts | null {
   const hexkey = resolveOrCreateDatabaseEncryptionKey();
   if (!hexkey) return null;
@@ -121,7 +210,8 @@ export class TursoConnectionManager {
 
   constructor(
     private readonly connectFactory: ConnectFactory = connect,
-    private shardIdleMs: number = SHARD_CONNECTION_IDLE_MS
+    private shardIdleMs: number = SHARD_CONNECTION_IDLE_MS,
+    private readonly libsqlClientFactory: LibsqlClientFactory = createClient
   ) {}
 
   /** Test hook: shorten idle eviction so a migration can span several intervals. */
@@ -365,6 +455,52 @@ export class TursoConnectionManager {
     });
   }
 
+  /**
+   * Open a Turso Cloud embedded replica through `@libsql/client`. The turso
+   * WAL-index recovery path is engine-specific and skipped here; `LibsqlDb`
+   * runs the equivalent best-effort WAL checkpoint (and replica sync) before
+   * close.
+   *
+   * `LibsqlDb` exposes the exact public surface of `TursoDb`, so the pooled
+   * handle keeps its type and every caller is engine-agnostic.
+   */
+  private async openLibsqlSyncConnection(
+    dbPath: string,
+    encryption: EncryptionOpts | null,
+    sync: TursoSyncSettings
+  ): Promise<TursoDb> {
+    let db: LibsqlDb | null = null;
+    try {
+      const config = buildLibsqlClientConfig({ dbPath, encryption, sync });
+      db = new LibsqlDb(this.libsqlClientFactory(config), { syncOnClose: true });
+      await db.execute("PRAGMA foreign_keys = ON");
+      const handle = db as unknown as TursoDb;
+      this.connections.set(dbPath, handle);
+      this.touchConnection(dbPath);
+      return handle;
+    } catch (error) {
+      if (db) {
+        try {
+          await db.close();
+        } catch {
+          // ignore close errors during cleanup
+        }
+      }
+      if (encryption) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (isTursoMultiProcessLockError(error)) {
+          throw wrapTursoOpenError(dbPath, error);
+        }
+        throw new Error(
+          `Failed to open encrypted database ${dbPath}: ${message}. ` +
+            `Check databaseEncryptionKey / cipher, or remove encryption config for plaintext shards.`,
+          { cause: error }
+        );
+      }
+      throw wrapTursoOpenError(dbPath, error);
+    }
+  }
+
   async getConnection(dbPath: string): Promise<TursoDb> {
     if (this.closingPromise) {
       await this.closingPromise;
@@ -393,6 +529,10 @@ export class TursoConnectionManager {
       }
 
       const encryption = resolveDatabaseEncryption();
+      const sync = resolveTursoSyncSettings();
+      if (sync) {
+        return await this.openLibsqlSyncConnection(dbPath, encryption, sync);
+      }
       const opts = buildConnectOptions(encryption);
       let database: Database | null = null;
       try {
